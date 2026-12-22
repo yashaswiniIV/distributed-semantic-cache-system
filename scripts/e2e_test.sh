@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# E2E 驗證腳本：測試一致性雜湊路由穩定性與語義快取命中
+# End-to-end validation script for the Distributed Semantic Cache & Stateful Routing System.
 #
-# 使用方式：
+# Usage:
 #   docker compose up --build -d
-#   ./scripts/e2e_test.sh
+#   bash scripts/e2e_test.sh
 #
-# 測試項目：
-#   1. Gateway 健康檢查
-#   2. 一致性雜湊穩定性：相同 system_prompt → 同一台 Worker
-#   3. 語義快取命中：第二次相同查詢應命中快取（延遲更低）
+# Checks:
+#   1. FastAPI gateway health check and 3-node Redis cluster registration
+#   2. Consistent hash stability: identical system_prompt -> same Redis node
+#   3. Semantic cache hit: repeated query hits cache with lower latency
+#   4. Cluster stats endpoint reports cache hits and LLM calls saved
 
 set -euo pipefail
 
@@ -16,7 +17,6 @@ GATEWAY="http://localhost:8080"
 PASS=0
 FAIL=0
 
-# ANSI 顏色（在 CI 環境可關閉）
 GREEN='\033[0;32m'
 RED='\033[0;31m'
 NC='\033[0m'
@@ -24,53 +24,50 @@ NC='\033[0m'
 pass() { echo -e "${GREEN}[PASS]${NC} $1"; PASS=$((PASS+1)); }
 fail() { echo -e "${RED}[FAIL]${NC} $1"; FAIL=$((FAIL+1)); }
 
-echo "=== 語義快取路由系統 E2E 驗證 ==="
+echo "=== Distributed Semantic Cache E2E Validation ==="
 echo "Gateway: $GATEWAY"
 echo ""
 
 # ---------------------------------------------------------------
-# 測試 1：健康檢查
+# Test 1: Health check & cluster topology
 # ---------------------------------------------------------------
-echo "[1] Gateway 健康檢查"
+echo "[1] Gateway health check & 3-node Redis cluster"
 HEALTH=$(curl -sf "$GATEWAY/health" || echo "")
-if echo "$HEALTH" | python3 -c "import sys,json; d=json.load(sys.stdin); assert d['status']=='ok'" 2>/dev/null; then
-  pass "Gateway /health returns {status: ok}"
-  echo "    Workers: $(echo "$HEALTH" | python3 -c "import sys,json; print(json.load(sys.stdin).get('workers','?'))")"
+if echo "$HEALTH" | python3 -c "import sys,json; d=json.load(sys.stdin); assert d['status']=='ok' and len(d['redis_nodes'])==3 and d['virtual_nodes_per_node']==150" 2>/dev/null; then
+  pass "Gateway /health OK with 3 Redis nodes and 150 virtual nodes/node"
+  echo "    Nodes: $(echo "$HEALTH" | python3 -c "import sys,json; print(json.load(sys.stdin).get('redis_nodes','?'))")"
 else
-  fail "Gateway /health failed or returned unexpected response: $HEALTH"
+  fail "Gateway /health failed or unexpected topology: $HEALTH"
 fi
 
 echo ""
 
 # ---------------------------------------------------------------
-# 測試 2：一致性雜湊穩定性
-# 相同 system_prompt 應路由到同一台 Worker（worker_id 固定）
+# Test 2: Consistent hash stability
 # ---------------------------------------------------------------
-echo "[2] 一致性雜湊穩定性（5 次相同 system_prompt → 應路由到同一台 Worker）"
-WORKER_IDS=()
+echo "[2] Consistent hash stability (5 identical system_prompt requests -> same Redis node)"
+NODES=()
 for i in {1..5}; do
   RESP=$(curl -sf -X POST "$GATEWAY/query" \
     -H "Content-Type: application/json" \
     -d '{"system_prompt":"You are a geography expert.","query":"Capital of France?"}' || echo "")
-  WID=$(echo "$RESP" | python3 -c "import sys,json; print(json.load(sys.stdin).get('worker_id','ERROR'))" 2>/dev/null || echo "ERROR")
-  WORKER_IDS+=("$WID")
+  NODE=$(echo "$RESP" | python3 -c "import sys,json; print(json.load(sys.stdin).get('redis_node','ERROR'))" 2>/dev/null || echo "ERROR")
+  NODES+=("$NODE")
 done
 
-UNIQUE=$(printf '%s\n' "${WORKER_IDS[@]}" | sort -u | wc -l | tr -d ' ')
-if [ "$UNIQUE" -eq 1 ] && [ "${WORKER_IDS[0]}" != "ERROR" ]; then
-  pass "Consistent routing: all 5 requests → ${WORKER_IDS[0]}"
+UNIQUE=$(printf '%s\n' "${NODES[@]}" | sort -u | wc -l | tr -d ' ')
+if [ "$UNIQUE" -eq 1 ] && [ "${NODES[0]}" != "ERROR" ]; then
+  pass "Consistent routing: all 5 requests -> ${NODES[0]}"
 else
-  fail "Routing unstable: got $UNIQUE distinct worker_ids (${WORKER_IDS[*]})"
+  fail "Routing unstable: got $UNIQUE distinct nodes (${NODES[*]})"
 fi
 
 echo ""
 
 # ---------------------------------------------------------------
-# 測試 3：語義快取命中
-# 第一次：Cache Miss（呼叫 LLM）
-# 第二次：Cache Hit（直接回傳，latency 更低）
+# Test 3: Semantic cache hit
 # ---------------------------------------------------------------
-echo "[3] 語義快取命中（第二次相同查詢應命中快取）"
+echo "[3] Semantic cache hit (second identical query should hit cache)"
 QUERY_PAYLOAD='{"system_prompt":"You are helpful.","query":"What is the speed of light?"}'
 
 RESP1=$(curl -sf -X POST "$GATEWAY/query" \
@@ -85,8 +82,8 @@ RESP2=$(curl -sf -X POST "$GATEWAY/query" \
 HIT2=$(echo "$RESP2" | python3 -c "import sys,json; print(json.load(sys.stdin).get('cache_hit','?'))" 2>/dev/null || echo "?")
 LAT2=$(echo "$RESP2" | python3 -c "import sys,json; print(round(json.load(sys.stdin).get('latency_ms',0),1))" 2>/dev/null || echo "?")
 
-echo "    1st call → cache_hit: $HIT1, latency: ${LAT1}ms"
-echo "    2nd call → cache_hit: $HIT2, latency: ${LAT2}ms"
+echo "    1st call -> cache_hit: $HIT1, latency: ${LAT1}ms"
+echo "    2nd call -> cache_hit: $HIT2, latency: ${LAT2}ms"
 
 if [ "$HIT2" = "True" ]; then
   pass "2nd call cache_hit=True (semantic cache working)"
@@ -97,14 +94,24 @@ fi
 echo ""
 
 # ---------------------------------------------------------------
-# 結果摘要
+# Test 4: Cluster stats endpoint
 # ---------------------------------------------------------------
-echo "=== 驗證結果摘要 ==="
+echo "[4] Cluster stats endpoint"
+STATS=$(curl -sf "$GATEWAY/stats" || echo "")
+if echo "$STATS" | python3 -c "import sys,json; d=json.load(sys.stdin); assert d['total_requests']>0 and d['cache_hits']>0" 2>/dev/null; then
+  pass "Gateway /stats reports live cache metrics"
+  echo "    Stats: $STATS"
+else
+  fail "Gateway /stats failed or returned unexpected data: $STATS"
+fi
+
+echo ""
+echo "=== Summary ==="
 echo -e "  ${GREEN}PASS: $PASS${NC}  ${RED}FAIL: $FAIL${NC}"
 if [ "$FAIL" -eq 0 ]; then
-  echo -e "  ${GREEN}全部通過 ✓${NC}"
+  echo -e "  ${GREEN}All checks passed${NC}"
   exit 0
 else
-  echo -e "  ${RED}有 $FAIL 項測試失敗${NC}"
+  echo -e "  ${RED}$FAIL check(s) failed${NC}"
   exit 1
 fi
