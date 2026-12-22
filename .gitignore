@@ -1,9 +1,10 @@
-gateway/vendor/
-worker/__pycache__/
-worker/.venv/
+__pycache__/
+gateway/__pycache__/
+gateway/tests/__pycache__/
+.venv/
 *.pyc
+.pytest_cache/
 .DS_Store
-gateway/gateway
 
 # IDE and Editor
 .idea/

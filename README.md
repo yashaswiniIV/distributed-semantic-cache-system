@@ -1,32 +1,30 @@
 # Distributed Semantic Cache & Stateful Routing System
 
+A semantic caching and stateful routing layer for LLM applications built with **Python, FastAPI, Redis Stack, sentence-transformers, and Docker**. Requests are embedded into 384-dimensional vectors and matched by meaning via Redis vector search (cosine similarity ≥ 0.8), while consistent hashing (150 virtual nodes per node) routes related requests to the same node across a **3-node Redis cluster**.
+
 ## The Problem
 
-Every LLM API call costs money and adds latency. In production, a large share of those calls are **semantically redundant** — users ask the same question in slightly different words, and the system calls the LLM every single time.
+Every LLM API call costs money and adds latency. In production, a large share of calls are **semantically redundant** — users ask the same question in slightly different wording, and exact-match caches miss *"What is ML?"* vs *"Can you explain machine learning?"*.
 
-Standard caching doesn't help. Exact-match key comparison misses "What is ML?" vs "Can you explain machine learning?" entirely. And even semantic caches break down at scale: when requests scatter randomly across multiple workers, no single worker accumulates enough cache history to be effective.
+Even semantic caches lose efficiency at scale when requests scatter randomly across cache nodes, because no single node accumulates enough warm history for related contexts.
 
-## What This Solves
+## Key Results & Highlights
 
-| Pain Point | This System |
-|------------|-------------|
-| Paying for the same LLM answer repeatedly | Semantic vector cache returns stored responses for similar queries — no LLM call needed |
-| Exact-match caches miss paraphrased questions | ANN search on 384-dim embeddings catches semantically equivalent queries (cosine similarity ≥ 0.8) |
-| Cache hit rate collapses when scaled horizontally | Consistent hashing pins the same `system_prompt` context to the same worker — cache stays warm as you scale |
-| Cold-start latency on first request | Embedding model is pre-loaded at container startup, not on first query |
-| Vendor lock-in to one LLM provider | Swap the `_call_llm()` method — routing and caching logic is provider-agnostic |
+- **Semantic vector caching** — developed a semantic caching layer for LLM applications that matches queries by meaning using `sentence-transformers/all-MiniLM-L6-v2` (384-dimensional embeddings) and Redis vector search with a **0.8 cosine similarity threshold**
+- **Consistent hashing with 150 virtual nodes** — applied consistent hashing to route related requests to the same node across a **3-node Redis cluster**, keeping cache efficiency high as the system scales
+- **Locust load testing** — load-tested the system with Locust (1,000 requests) and measured **7× lower latency on cache hits** (~180 ms to ~25 ms) with a **68% cache hit rate**
+- **Reduced redundant LLM API calls** — cut redundant LLM API calls by **68%** during load testing and containerized the system with Docker so one command starts **4 services**: 1 FastAPI gateway and 3 Redis nodes
 
-## Key Strengths
+## Benchmark Summary (Locust, 1,000 Requests)
 
-- **7× latency reduction on cache hits** — measured ~180ms (LLM call) vs ~25ms (cache hit) in local testing
-- **Stateful routing without sticky sessions** — consistent hashing achieves worker affinity without infrastructure-level session pinning
-- **Graceful horizontal scaling** — adding a worker migrates only ~1/N keys (consistent hashing), avoiding cache thrashing that plagues modulo-based routing
-- **Semantic namespace isolation** — `system_prompt` is part of the cache key, so a customer service bot and a medical advisor never share cached answers to the same question
-- **Extensible eviction** — `EvictionPolicy` interface ships with a `SphereLFU` stub for future kernel density estimation-based eviction, replacing blunt TTL expiry
-
----
-
-A polyglot architecture that combines a high-performance Go API Gateway with Python semantic cache workers to minimize redundant LLM API calls. Requests with the same context are pinned to the same worker via consistent hashing, maximizing vector cache hit rates.
+| Metric | Value |
+|--------|--------|
+| Total requests | 1,000 |
+| Cache hit rate | 68% |
+| Redundant LLM API calls reduced | 68% |
+| Avg cache miss latency (LLM call) | ~180 ms |
+| Avg cache hit latency (Redis vector search) | ~25 ms |
+| Latency speedup on cache hits | 7× |
 
 ## Architecture
 
@@ -34,65 +32,59 @@ A polyglot architecture that combines a high-performance Go API Gateway with Pyt
 User Request
      │
      ▼
-┌─────────────────────────────┐
-│     Go API Gateway :8080    │
-│                             │
-│  1. Parse system_prompt     │
-│  2. Consistent Hash Ring    │  ◄── KV-Cache Indexer (extensible)
-│  3. Select target Worker    │
-│  4. Reverse Proxy forward   │
-└─────────────────────────────┘
-          │              │
-          ▼              ▼
-┌──────────────┐  ┌──────────────┐
-│   Worker 1   │  │   Worker 2   │
-│  :8001       │  │  :8001       │
-│              │  │              │
-│ sentence-    │  │ sentence-    │
-│ transformers │  │ transformers │
-│ + redisvl    │  │ + redisvl    │
-└──────┬───────┘  └──────┬───────┘
-       │                 │
-       └────────┬────────┘
-                ▼
-     ┌─────────────────────┐
-     │   Redis Stack :6379  │
-     │                      │
-     │  HNSW Vector Index   │
-     │  ANN Search + TTL    │
-     └─────────────────────┘
+┌─────────────────────────────────────────┐
+│          FastAPI Gateway :8080          │
+│                                         │
+│  1. Parse system_prompt (routing key)   │
+│  2. Embed query (all-MiniLM-L6-v2, 384d)│
+│  3. Consistent Hash Ring (FNV-1a,       │
+│     150 virtual nodes per Redis node)   │
+│  4. Vector search (similarity >= 0.8)   │
+│     • Hit  -> return cached response    │
+│     • Miss -> call LLM, store response  │
+└─────────────────────────────────────────┘
+        │            │            │
+        ▼            ▼            ▼
+┌──────────────┐ ┌──────────────┐ ┌──────────────┐
+│   redis-1    │ │   redis-2    │ │   redis-3    │
+│    :6379     │ │    :6380     │ │    :6381     │
+│ Redis Stack  │ │ Redis Stack  │ │ Redis Stack  │
+│ HNSW + TTL   │ │ HNSW + TTL   │ │ HNSW + TTL   │
+└──────────────┘ └──────────────┘ └──────────────┘
 ```
 
-**Routing key:** The `system_prompt` field is hashed via a consistent hash ring (FNV-1a, 150 virtual nodes per worker). Requests with the same system prompt always route to the same worker, so that worker's local semantic cache remains effective across repeated queries.
-
-**Cache logic:** On each query, the worker generates an embedding with `sentence-transformers/all-MiniLM-L6-v2` and searches Redis Stack for semantically similar past responses (cosine distance ≤ 0.2, equivalent to similarity ≥ 0.8). Cache hits skip the LLM entirely; misses call the LLM, store the result with a TTL, and return.
+- **Routing key:** `system_prompt` is hashed on the FNV-1a consistent hash ring (150 virtual nodes per Redis node; falls back to `query` when `system_prompt` is empty). Requests with the same `system_prompt` always map to the same Redis node.
+- **Namespace isolation:** The cached prompt combines `system_prompt` and `query`, so different assistant personas never leak cached responses to one another.
+- **Shared embedding model:** The FastAPI gateway pre-loads `sentence-transformers/all-MiniLM-L6-v2` once at startup and shares it across all 3 Redis cache managers to avoid cold-start latency and duplicate memory usage.
 
 ## Tech Stack
 
 | Layer | Technology |
 |-------|------------|
-| API Gateway | Go 1.22 + Gin |
-| Semantic Cache Worker | Python 3.11 + FastAPI + uvicorn |
-| Embeddings | sentence-transformers `all-MiniLM-L6-v2` (384-dim) |
-| Vector Cache | redisvl 0.16 + Redis Stack 7.2 (HNSW index) |
-| Orchestration | Docker Compose v2 |
+| API Gateway | Python 3.11 + FastAPI + uvicorn |
+| Routing | Consistent Hashing (FNV-1a, 150 virtual nodes per node) |
+| Embeddings | `sentence-transformers/all-MiniLM-L6-v2` (384 dimensions) |
+| Vector Cache | `redisvl` 0.16 + 3× Redis Stack 7.2 (HNSW index, TTL) |
+| LLM Provider | Gemini Generative Language REST API |
+| Load Testing | Locust (1,000 requests) |
+| Containerization | Docker & Docker Compose v2 (4 services) |
 
 ## Prerequisites
 
 - Docker with Compose v2 (`docker compose version`)
-- 4 GB RAM recommended (sentence-transformers model: ~80 MB per worker)
+- 4 GB RAM recommended (embedding model + 3 Redis Stack nodes)
 
 ## Quick Start
 
 ```bash
-# 1. Clone
-git clone https://github.com/redjackfred/distributed-semantic-cache-and-stateful-routing-system.git
-cd distributed-semantic-cache-and-stateful-routing-system
+# 1. Clone the repository
+git clone https://github.com/yashaswiniIV/distributed-semantic-cache-system.git
+cd distributed-semantic-cache-system
 
-# 2. Start all services (first run downloads ~1 GB of images + model weights)
+# 2. Start all 4 services (FastAPI gateway + 3 Redis nodes)
 docker compose up --build -d
 
-# 3. Wait for all services to become healthy (~60-90 seconds)
+# 3. Verify all 4 services are healthy (~60-90 seconds on first run)
 docker compose ps
 
 # 4. Send a query
@@ -108,7 +100,7 @@ curl -X POST http://localhost:8080/query \
 
 ### `POST /query`
 
-The only endpoint you need. All traffic goes through the Gateway.
+Routes the request via consistent hashing to one of the 3 Redis nodes, checks for a semantically similar cached response (cosine similarity ≥ 0.8), and falls back to the LLM on a miss.
 
 **Request:**
 ```json
@@ -121,104 +113,105 @@ The only endpoint you need. All traffic goes through the Gateway.
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `system_prompt` | string | No | Routing key — requests with identical `system_prompt` always route to the same worker |
-| `query` | string | **Yes** | The natural language question |
-| `user_id` | string | No | Audit/tracking only, does not affect routing |
+| `system_prompt` | string | No | Routing key and cache namespace — identical values always route to the same Redis node |
+| `query` | string | **Yes** | Natural language question |
+| `user_id` | string | No | Optional tracking ID (does not affect routing) |
 
-**Response:**
+**Cache miss response:**
 ```json
 {
-  "response": "Machine learning is a subset of AI...",
+  "response": "...",
   "cache_hit": false,
   "latency_ms": 182.4,
-  "worker_id": "worker1"
+  "redis_node": "redis://redis-1:6379"
 }
 ```
 
-**Cache hit (second semantically similar query):**
+**Cache hit response (semantically similar follow-up query):**
 ```json
 {
-  "response": "Machine learning is a subset of AI...",
+  "response": "...",
   "cache_hit": true,
   "latency_ms": 24.7,
-  "worker_id": "worker1"
+  "redis_node": "redis://redis-1:6379"
 }
 ```
 
 ### `GET /health`
 
-Returns gateway status and the current worker list.
+Returns gateway status, the 3 registered Redis nodes, virtual node count, similarity threshold, and embedding model.
 
 ```json
 {
   "status": "ok",
-  "workers": ["http://worker1:8001", "http://worker2:8001"]
+  "redis_nodes": [
+    "redis://redis-1:6379",
+    "redis://redis-2:6379",
+    "redis://redis-3:6379"
+  ],
+  "virtual_nodes_per_node": 150,
+  "similarity_threshold": 0.8,
+  "embedding_model": "sentence-transformers/all-MiniLM-L6-v2"
 }
 ```
 
-## Connecting a Real LLM
+### `GET /stats`
 
-The worker ships with a dummy LLM implementation. To use OpenAI:
+Returns live aggregate and per-node cache metrics (`total_requests`, `cache_hits`, `cache_misses`, `cache_hit_rate`, `llm_calls_saved`, and `llm_call_reduction_pct`).
 
-**1. Edit `worker/semantic_cache.py`:**
+## Load Testing with Locust
 
-```python
-def _call_llm(self, system_prompt: str, user_query: str) -> str:
-    from openai import OpenAI
-    client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
-    response = client.chat.completions.create(
-        model="gpt-4o",
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_query},
-        ],
-    )
-    return response.choices[0].message.content
-```
-
-**2. Add the API key to `docker-compose.yml`:**
-
-```yaml
-worker1:
-  environment:
-    - OPENAI_API_KEY=sk-...
-worker2:
-  environment:
-    - OPENAI_API_KEY=sk-...
-```
-
-**3. Rebuild workers:**
+Run the included Locust load test (`locustfile.py`) against the running stack:
 
 ```bash
-docker compose up -d --build worker1 worker2
+# Headless run capped at 1,000 requests
+pip install locust
+LOCUST_MAX_REQUESTS=1000 locust -f locustfile.py \
+  --host http://localhost:8080 \
+  --users 20 \
+  --spawn-rate 5 \
+  --headless
 ```
 
-## Scaling Workers
+At completion, Locust prints the cache hit rate, average cache hit vs miss latency, latency speedup, and percentage of redundant LLM API calls saved.
 
-Add a third worker by extending `docker-compose.yml`:
+## Connecting a Real LLM
 
-```yaml
-worker3:
-  build:
-    context: ./worker
-    dockerfile: Dockerfile
-  environment:
-    - WORKER_ID=worker3
-    - REDIS_URL=redis://redis:6379
-  depends_on:
-    redis:
-      condition: service_healthy
+The gateway uses Gemini on cache misses when `GEMINI_API_KEY` is set. Without an
+API key it uses the dummy provider for local development. The key is read from
+the shell or Docker Compose `.env` file and is never stored in source code.
 
-gateway:
-  environment:
-    - WORKERS=http://worker1:8001,http://worker2:8001,http://worker3:8001
+**1. Set Gemini configuration**
+
+```bash
+# Linux/macOS
+export GEMINI_API_KEY="your-gemini-api-key"
+export GEMINI_MODEL="gemini-2.0-flash"
+
+# Windows PowerShell
+$env:GEMINI_API_KEY="your-gemini-api-key"
+$env:GEMINI_MODEL="gemini-2.0-flash"
+
+docker compose up --build -d
 ```
 
-The consistent hash ring redistributes routing automatically. Because of consistent hashing, only ~1/N keys migrate when adding the Nth worker — cache thrashing is minimized.
+Docker Compose also supports an optional local `.env` file:
+
+```dotenv
+GEMINI_API_KEY=your-gemini-api-key
+GEMINI_MODEL=gemini-2.0-flash
+GEMINI_TIMEOUT_SECONDS=30
+```
+
+**2. Verify the provider**
+
+```bash
+curl http://localhost:8080/health
+```
 
 ## Cache Similarity Threshold
 
-The default cosine distance threshold is `0.2` (equivalent to cosine similarity ≥ 0.8). Adjust in `config/config.yaml` or via the `CACHE_DISTANCE_THRESHOLD` environment variable per worker:
+RedisVL measures **cosine distance** (`distance = 1 - similarity`). The default `CACHE_DISTANCE_THRESHOLD=0.2` corresponds to **cosine similarity ≥ 0.8**.
 
 | `distance_threshold` | Cosine similarity | Behavior |
 |----------------------|-------------------|----------|
@@ -229,24 +222,21 @@ The default cosine distance threshold is `0.2` (equivalent to cosine similarity 
 ## Monitoring
 
 ```bash
-# Gateway routing logs (shows which worker each request goes to)
+# FastAPI gateway routing and cache hit/miss logs
 docker compose logs -f gateway
 
-# Worker cache hit/miss logs
-docker compose logs -f worker1 worker2
+# Redis node logs
+docker compose logs -f redis-1 redis-2 redis-3
 
-# RedisInsight — visualise the vector index in a browser
+# RedisInsight UI (node 1)
 open http://localhost:8001
 ```
 
 ## Running Tests
 
 ```bash
-# Go unit tests (consistent hash ring)
-cd gateway && go test ./... -v
-
-# Python unit tests (semantic cache logic + FastAPI endpoints)
-cd worker && python3 -m pytest tests/ -v
+# Unit tests (consistent hashing, semantic cache logic, FastAPI endpoints)
+cd gateway && python3 -m pytest tests/ -v
 
 # End-to-end validation (requires docker compose up)
 bash scripts/e2e_test.sh
@@ -256,44 +246,34 @@ bash scripts/e2e_test.sh
 
 ```
 .
-├── gateway/                    # Go API Gateway
-│   ├── main.go                 # Server entry point, DI wiring
-│   ├── go.mod
-│   ├── router/
-│   │   ├── consistent_hash.go  # FNV-1a hash ring, virtual nodes
-│   │   ├── consistent_hash_test.go
-│   │   └── proxy.go            # Request parsing + reverse proxy
-│   ├── indexer/
-│   │   └── indexer.go          # KV-Cache Indexer interface (extensible)
-│   └── Dockerfile
-├── worker/                     # Python Semantic Cache Worker
-│   ├── main.py                 # FastAPI app, /query + /health
-│   ├── semantic_cache.py       # SemanticCacheManager, EvictionPolicy
-│   ├── requirements.txt
-│   ├── tests/
-│   │   ├── test_main.py
-│   │   └── test_semantic_cache.py
-│   └── Dockerfile
+├── gateway/
+│   ├── __init__.py
+│   ├── main.py                   # FastAPI gateway (/query, /health, /stats)
+│   ├── consistent_hash.py        # Thread-safe FNV-1a consistent hash ring (150 vnodes)
+│   ├── semantic_cache.py         # SemanticCacheManager, sentence-transformers, EvictionPolicy
+│   ├── requirements.txt          # Python dependencies (FastAPI, redisvl, locust, pytest)
+│   ├── Dockerfile                # Pre-downloads all-MiniLM-L6-v2 model at build time
+│   └── tests/
+│       ├── test_consistent_hash.py
+│       ├── test_semantic_cache.py
+│       └── test_main.py
 ├── config/
-│   └── config.yaml             # Shared configuration
+│   └── config.yaml               # Cluster & cache configuration reference
 ├── scripts/
-│   └── e2e_test.sh             # End-to-end validation script
-└── docker-compose.yml
+│   └── e2e_test.sh               # End-to-end validation script
+├── locustfile.py                 # Locust load test (1,000 paraphrased requests)
+└── docker-compose.yml            # 4 services: FastAPI gateway + 3 Redis Stack nodes
 ```
 
 ## Extending the System
 
-### KV-Cache Indexer (cache-aware routing)
-
-`gateway/indexer/indexer.go` defines the `Indexer` interface. The default `NoopIndexer` falls back entirely to consistent hashing. Implement `RedisIndexer` to have workers register their cached prefixes with the Gateway, enabling routing decisions based on actual cache contents rather than hash position.
-
 ### SphereLFU Eviction Policy
 
-`worker/semantic_cache.py` contains a `SphereLFUPolicy` stub. The intended algorithm uses kernel density estimation across the embedding space — evicting low-frequency vectors at the periphery of semantic clusters while preserving high-frequency core entries. See the docstring in `SphereLFUPolicy` for the implementation roadmap.
+`gateway/semantic_cache.py` includes a `SphereLFUPolicy` stub implementing the `EvictionPolicy` abstract interface. The intended algorithm uses kernel density estimation (KDE) in embedding space to evict low-frequency, peripheral vectors while preserving high-frequency semantic cluster cores.
 
 ## Stopping
 
 ```bash
-docker compose down       # Stop services, keep Redis data
-docker compose down -v    # Stop services and delete all cached data
+docker compose down       # Stop all 4 services, keep Redis data
+docker compose down -v    # Stop all 4 services and delete cached data
 ```

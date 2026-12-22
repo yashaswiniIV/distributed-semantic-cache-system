@@ -1,75 +1,62 @@
-version: "3.9"
-
 # ============================================================
-# 分散式語義快取路由系統 — 完整服務編排
+# Distributed Semantic Cache & Stateful Routing System
 #
-# 服務拓撲：
-#   使用者 → [gateway:8080] → 一致性雜湊 → [worker1:8001] ↘
-#                                          → [worker2:8001] → [redis:6379]
+# One command starts 4 services:
+#   - gateway (FastAPI gateway on :8080)
+#   - redis-1 (Redis Stack node 1 on :6379, RedisInsight UI on :8001)
+#   - redis-2 (Redis Stack node 2 on :6380)
+#   - redis-3 (Redis Stack node 3 on :6381)
 #
-# 路由穩定性驗證：
-#   同一 system_prompt 的請求，無論發送幾次，
-#   都應路由到同一台 Worker（觀察 worker_id 欄位是否固定）。
+# Request flow:
+#   Client -> [gateway:8080] -> Consistent Hash (150 vnodes) -> [redis-1 | redis-2 | redis-3]
 # ============================================================
 
 services:
 
-  # Redis Stack：向量資料庫 + TTL 管理 + RediSearch 向量索引
-  redis:
+  # Redis Stack node 1: vector search + TTL + RedisInsight UI
+  redis-1:
     image: redis/redis-stack:7.2.0-v9
-    container_name: semantic-cache-redis
+    container_name: semantic-cache-redis-1
     ports:
       - "6379:6379"
-      - "8001:8001"    # RedisInsight Web UI
+      - "8001:8001"
     volumes:
-      - redis_data:/data
+      - redis1_data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 3s
       retries: 10
 
-  # Python Worker 1：語義快取處理節點
-  worker1:
-    build:
-      context: ./worker
-      dockerfile: Dockerfile
-    container_name: semantic-cache-worker1
-    environment:
-      - WORKER_ID=worker1
-      - REDIS_URL=redis://redis:6379
-      - CACHE_DISTANCE_THRESHOLD=0.2
-      - CACHE_TTL_SECONDS=3600
-    depends_on:
-      redis:
-        condition: service_healthy
+  # Redis Stack node 2: vector search + TTL
+  redis-2:
+    image: redis/redis-stack:7.2.0-v9
+    container_name: semantic-cache-redis-2
+    ports:
+      - "6380:6379"
+    volumes:
+      - redis2_data:/data
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health')"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
-  # Python Worker 2：用於測試一致性雜湊負載分配
-  worker2:
-    build:
-      context: ./worker
-      dockerfile: Dockerfile
-    container_name: semantic-cache-worker2
-    environment:
-      - WORKER_ID=worker2
-      - REDIS_URL=redis://redis:6379
-      - CACHE_DISTANCE_THRESHOLD=0.2
-      - CACHE_TTL_SECONDS=3600
-    depends_on:
-      redis:
-        condition: service_healthy
+  # Redis Stack node 3: vector search + TTL
+  redis-3:
+    image: redis/redis-stack:7.2.0-v9
+    container_name: semantic-cache-redis-3
+    ports:
+      - "6381:6379"
+    volumes:
+      - redis3_data:/data
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health')"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
-  # Go API Gateway：控制層與路由層
+  # FastAPI Gateway: embeddings, consistent hashing (150 vnodes), semantic caching
   gateway:
     build:
       context: ./gateway
@@ -78,21 +65,35 @@ services:
     ports:
       - "8080:8080"
     environment:
-      - WORKERS=http://worker1:8001,http://worker2:8001
-      - PORT=8080
+      - REDIS_NODES=redis://redis-1:6379,redis://redis-2:6379,redis://redis-3:6379
+      - HASH_REPLICAS=150
+      - REDIS_INDEX_NAME=llmcache
+      - CACHE_DISTANCE_THRESHOLD=0.2
+      - CACHE_TTL_SECONDS=3600
+      - EMBEDDING_MODEL=sentence-transformers/all-MiniLM-L6-v2
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - GEMINI_MODEL=${GEMINI_MODEL:-gemini-2.0-flash}
+      - GEMINI_TIMEOUT_SECONDS=${GEMINI_TIMEOUT_SECONDS:-30}
+      - DUMMY_LLM_LATENCY_MS=150
     depends_on:
-      worker1:
+      redis-1:
         condition: service_healthy
-      worker2:
+      redis-2:
+        condition: service_healthy
+      redis-3:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://localhost:8080/health"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/health')"]
       interval: 10s
       timeout: 5s
       retries: 5
 
 volumes:
-  redis_data:
+  redis1_data:
+    driver: local
+  redis2_data:
+    driver: local
+  redis3_data:
     driver: local
 
 networks:
